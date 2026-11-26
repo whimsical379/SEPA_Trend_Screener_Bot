@@ -1,2 +1,5 @@
 ﻿ID,Company,Sector,Price,SL,BE,MA50,MA150,MA200,RSI14,Bias200,VolRatio,Msg,StrategyVersion,Date
 ARMK,Aramark,Industrials,56.58,52.62,64.5,55.13,54.32,50.88,53.3,1.112,1.28,周线通过 | 日线通过,v1.6,2026-11-19
+A,Agilent Technologies Inc,Healthcare,183.52,170.67,209.21,172.27,146.42,139.18,56.5,1.319,1.67,周线通过 | 日线通过,v1.6,2026-11-26
+DLTR,Dollar Tree Inc,Consumer Defensive,154.65,143.82,176.3,126.35,119.38,117.97,56.6,1.311,2.51,周线通过 | 日线通过,v1.6,2026-11-26
+ROIV,Roivant Sciences Ltd,Healthcare,42.34,39.38,48.27,37.21,34.45,32.88,64.3,1.288,1.42,周线通过 | 日线通过,v1.6,2026-11-26
