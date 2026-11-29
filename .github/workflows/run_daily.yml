@@ -1,8 +1,10 @@
 name: SEPA股票筛选策略每日运行
 on:
-  # 定时规则：UTC时间每日22:00 = 北京时间次日早上6:00（美股盘后，数据已更新）
+  # 定时规则：UTC 21:23 = 北京时间次日 05:23（美股盘后，数据已更新）
+  # v1.6.1：原 22:00 整点撞上全 GitHub 调度高峰，实测排队延迟 3.5~8 小时（邮件中午才到）。
+  # GitHub 官方建议 cron 避开整点分钟，错峰后排队延迟通常可从小时级降至分钟级。
   schedule:
-    - cron: '0 22 * * *'
+    - cron: '23 21 * * *'
   # 保留手动触发功能，方便测试
   workflow_dispatch:
 
@@ -27,13 +29,18 @@ jobs:
           pip install -r requirements.txt
 
       # 4. 运行你的SEPA策略脚本
+      # v1.6.1：stdout/stderr 重定向到 .log 文件（"上传运行日志"步骤此前因无文件一直是空操作），
+      # cat 回显保证 Actions 页面照常可读；保留退出码，脚本失败时本步骤正确标红。
       - name: 执行股票筛选策略
         env:
           # SMTP 邮件推送配置（QQ邮箱授权码等）
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           SMTP_TO: ${{ secrets.SMTP_TO }}
-        run: python sepa_screener_bot.py
+        run: |
+          python sepa_screener_bot.py > run_$(date +%F).log 2>&1; code=$?
+          cat run_$(date +%F).log
+          exit $code
         
 # 5. 将生成的 CSV 数据自动提交回 GitHub 仓库
       - name: 自动更新历史数据库
