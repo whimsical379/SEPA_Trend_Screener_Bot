@@ -3,6 +3,8 @@
 SEPA 趋势策略自动化筛选（周线闸门 + 日线核心 + 差一步标的追踪）
 """
 import os
+import sys
+import time
 import smtplib
 import yaml
 import pandas as pd
@@ -354,62 +356,78 @@ def is_us_trading_day():
         return True
 
 # ===================== 初筛函数 =====================
-def get_finviz_screened_tickers():
-    """finviz自动初筛 + 市值二次校验
-    返回: (tickers列表, finviz原始DataFrame) —— DataFrame 含 Company/Sector，供邮件展示
+def get_finviz_screened_tickers(max_retries=3, retry_delay=45):
+    """finviz自动初筛 + 市值二次校验，接口失败自动退避重试（v1.6.1）
+
+    背景：finviz WAF 对 GitHub runner IP（Azure 数据中心段）间歇性返回 403
+    （2026-11-24 日志实锤），单次拦截通常数十秒内自行解除，故失败后做有限次
+    退避重试；重试全部失败则返回 ok=False，由调用方终止筛选并显式报错。
+
+    返回: (tickers列表, finviz原始DataFrame, ok)
+      ok=True  —— 初筛链路正常（tickers 可能为空 = 筛选后无符合条件标的）
+      ok=False —— 重试后仍失败（接口故障），调用方应 exit(1) 让 Actions 标红
     """
-    try:
-        f_screener = Overview()
-        filters_dict = {
-            'Market Cap.': '+Large (over $10bln)',
-            'Price': 'Over $5',
-            'Average Volume': 'Over 2M',
-            'Current Volume': 'Over 2M',
-            'IPO Date': 'More than a year ago',
-            '200-Day Simple Moving Average': 'Price above SMA200'
-        }
-        f_screener.set_filter(filters_dict=filters_dict)
-        df_res = f_screener.screener_view()
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            f_screener = Overview()
+            filters_dict = {
+                'Market Cap.': '+Large (over $10bln)',
+                'Price': 'Over $5',
+                'Average Volume': 'Over 2M',
+                'Current Volume': 'Over 2M',
+                'IPO Date': 'More than a year ago',
+                '200-Day Simple Moving Average': 'Price above SMA200'
+            }
+            f_screener.set_filter(filters_dict=filters_dict)
+            df_res = f_screener.screener_view()
 
-        # [排查打点] 环节①：finviz 原始返回
-        if df_res is None or df_res.empty:
-            print("❌[排查] 环节① finviz 返回空/None: df_res =", df_res)
-            return [], None
-        print(f"🔍[排查] 环节① finviz 原始返回: {len(df_res)} 只 | 列名: {list(df_res.columns)}")
+            # [排查打点] 环节①：finviz 原始返回（空页多为 WAF 拦截，按失败重试）
+            if df_res is None or df_res.empty:
+                last_err = "finviz 返回空/None（疑似WAF拦截空页或解析失效）"
+                print(f"❌[排查] 第{attempt}/{max_retries}次 环节① {last_err}")
+            else:
+                print(f"🔍[排查] 环节① finviz 原始返回: {len(df_res)} 只 | 列名: {list(df_res.columns)}")
 
-        initial_tickers = df_res['Ticker'].tolist()
+                initial_tickers = df_res['Ticker'].tolist()
 
-        # ===== 市值二次过滤 =====
-        # 修复: 原逻辑用 yfinance 逐只 fast_info 校验，但 Yahoo 对脚本/IP 限流严重
-        # (YFRateLimitError: Too Many Requests)，导致候选标的被 except 静默丢弃而骤减。
-        # finviz screener 本身返回 Market Cap 列（float64，美元），直接用该列过滤即可，
-        # 既规避限流又大幅提速。
-        final_tickers = []
-        if 'Market Cap' in df_res.columns:
-            mc_m = df_res['Market Cap'] / 1e6  # 转成百万美元
-            before = len(df_res)
-            df_res = df_res[(mc_m >= MARKET_CAP_MIN) & (mc_m <= MARKET_CAP_MAX)]
-            final_tickers = df_res['Ticker'].tolist()
-            print(f"🔍[排查] 环节② 市值过滤(finviz Market Cap列): {before} → {len(final_tickers)} 只 "
-                  f"(范围 {MARKET_CAP_MIN}-{MARKET_CAP_MAX}M)")
-        else:
-            # 兜底: finviz 结果无 Market Cap 列时回退到 yfinance 校验（注意可能被限流）
-            print(f"⚠️ finviz 结果缺少 Market Cap 列，回退 yfinance 校验 (目标: {MARKET_CAP_MIN}-{MARKET_CAP_MAX}M)...")
-            skipped = 0
-            for ticker in initial_tickers:
-                try:
-                    info = yf.Ticker(ticker).fast_info
-                    mkt_cap_m = info['marketCap'] / 1e6
-                    if MARKET_CAP_MIN <= mkt_cap_m <= MARKET_CAP_MAX:
-                        final_tickers.append(ticker)
-                except Exception as e:
-                    skipped += 1
-                    print(f"⚠️[排查] {ticker} 市值校验失败: {type(e).__name__}: {e}")
-            print(f"🔍[排查] 环节② 市值二次校验后: {len(final_tickers)} 只 (失败/跳过 {skipped} 只)")
-        return final_tickers, df_res
-    except Exception as e:
-        print(f"❌ finviz初筛接口调用失败: {type(e).__name__}: {e}")
-        return [], None
+                # ===== 市值二次过滤 =====
+                # 修复: 原逻辑用 yfinance 逐只 fast_info 校验，但 Yahoo 对脚本/IP 限流严重
+                # (YFRateLimitError: Too Many Requests)，导致候选标的被 except 静默丢弃而骤减。
+                # finviz screener 本身返回 Market Cap 列（float64，美元），直接用该列过滤即可，
+                # 既规避限流又大幅提速。
+                final_tickers = []
+                if 'Market Cap' in df_res.columns:
+                    mc_m = df_res['Market Cap'] / 1e6  # 转成百万美元
+                    before = len(df_res)
+                    df_res = df_res[(mc_m >= MARKET_CAP_MIN) & (mc_m <= MARKET_CAP_MAX)]
+                    final_tickers = df_res['Ticker'].tolist()
+                    print(f"🔍[排查] 环节② 市值过滤(finviz Market Cap列): {before} → {len(final_tickers)} 只 "
+                          f"(范围 {MARKET_CAP_MIN}-{MARKET_CAP_MAX}M)")
+                else:
+                    # 兜底: finviz 结果无 Market Cap 列时回退到 yfinance 校验（注意可能被限流）
+                    print(f"⚠️ finviz 结果缺少 Market Cap 列，回退 yfinance 校验 (目标: {MARKET_CAP_MIN}-{MARKET_CAP_MAX}M)...")
+                    skipped = 0
+                    for ticker in initial_tickers:
+                        try:
+                            info = yf.Ticker(ticker).fast_info
+                            mkt_cap_m = info['marketCap'] / 1e6
+                            if MARKET_CAP_MIN <= mkt_cap_m <= MARKET_CAP_MAX:
+                                final_tickers.append(ticker)
+                        except Exception as e:
+                            skipped += 1
+                            print(f"⚠️[排查] {ticker} 市值校验失败: {type(e).__name__}: {e}")
+                    print(f"🔍[排查] 环节② 市值二次校验后: {len(final_tickers)} 只 (失败/跳过 {skipped} 只)")
+                return final_tickers, df_res, True
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+            print(f"❌[排查] 第{attempt}/{max_retries}次 finviz初筛调用失败: {last_err}")
+        if attempt < max_retries:
+            print(f"⏳ 等待{retry_delay}秒后进行第{attempt + 1}次重试...")
+            time.sleep(retry_delay)
+
+    print(f"❌ finviz初筛重试{max_retries}次仍失败，本次筛选中止: {last_err}")
+    return [], None, False
 
 # ===================== 数据获取 =====================
 def get_data(symbol: str, interval='1d'):
@@ -705,13 +723,24 @@ def run_sepa_bot():
 
     date_str = run_time[5:10]  # MM-DD，用于邮件标题
 
-    tickers, screener_df = get_finviz_screened_tickers()
+    tickers, screener_df, screen_ok = get_finviz_screened_tickers()
+
+    # v1.6.1: 接口故障与"真实无入选"分开处理——故障时先发 🚨 邮件再 exit(1)，
+    # 让 Actions 标红，避免再次出现"绿色 ✅ 空转数周无人察觉"
+    # （2026-09-30 finviz 改版 与 2026-11-24 WAF 拦截 runner IP 两次教训）。
+    if not screen_ok:
+        subject = f"🚨 SEPA美股筛选 {date_str} | 初筛失败(已重试)"
+        print("❌ finviz初筛重试后仍失败，本日筛选中止（本次运行将标记为失败）")
+        send_email_msg(subject, build_email_html(subject, heartbeat_body_html(0, run_time,
+                       note="finviz 接口连续失败（疑似 WAF 拦截 runner IP），本日未执行筛选。"
+                            "请稍后到 Actions 页手动重新运行；若连续多日出现，考虑更换触发时段或增加重试次数。")), html=True)
+        sys.exit(1)
 
     if not tickers:
         subject = f"📉 SEPA美股筛选 {date_str} | 初筛无结果"
         print("❌ finviz初筛无符合条件的标的，已发送心跳通知")
         send_email_msg(subject, build_email_html(subject, heartbeat_body_html(0, run_time,
-                       note="finviz 初筛无符合条件的标的或调用失败，请检查运行日志。")), html=True)
+                       note="finviz 初筛调用成功，但无标的通过全部筛选条件。")), html=True)
         return
 
     n_candidates = len(tickers)
